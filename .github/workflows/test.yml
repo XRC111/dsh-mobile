@@ -92,6 +92,30 @@ jobs:
           if (Test-Path $c) { Write-Host "兼容豁免：$(Get-Content $c -Raw)" }
           else { Write-Host '::warning::没有 compatibility.json —— 这个 APK 不会带任何兼容豁免' }
 
+      # libnode.so 是 ~84MB 的原生构建输入，被 .gitignore 排除（仓库只留源码），
+      # 而 CMakeLists.txt 以 IMPORTED 方式链接 app/src/main/jniLibs/arm64-v8a/libnode.so。
+      # 自包含 CI 没有作者本机 .vendor/nodejs-mobile-android，因此从本仓库已发布
+      # APK（v0.5.3，与当前 CMakeLists.txt / jniInclude/node 工具链完全一致）提取，
+      # 不依赖 dsh-desktop 或任何会过期的 Actions artifact。
+      - name: 准备 libnode.so
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $dst = [System.IO.Path]::GetFullPath('app/src/main/jniLibs/arm64-v8a/libnode.so')
+          if (Test-Path $dst) { Write-Host 'libnode.so 已就位'; exit 0 }
+          $apk = Join-Path $env:RUNNER_TEMP 'dsh-libnode-source.apk'
+          Invoke-WebRequest -Uri 'https://github.com/XRC111/dsh-mobile/releases/download/v0.5.3/DSH-Android-0.5.3-release.apk' -OutFile $apk
+          Add-Type -AssemblyName System.IO.Compression.ZipFile
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($apk)
+          try {
+            $entry = $zip.GetEntry('lib/arm64-v8a/libnode.so')
+            if (-not $entry) { throw 'APK 中缺少 lib/arm64-v8a/libnode.so' }
+            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dst, $true)
+          } finally { $zip.Dispose() }
+          Write-Host ("libnode.so 已落位：{0:N1} MB" -f ((Get-Item $dst).Length / 1MB))
+
       - name: 构建 APK（debug）
         run: npm run build:apk
 
