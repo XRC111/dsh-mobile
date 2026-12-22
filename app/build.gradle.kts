@@ -42,56 +42,51 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // ⚠️ 签名从 local.properties 读，不写死在这里。
+            // ⚠️ 签名从 local.properties 读，不写死在这里；密钥与密码都不进仓库。
             //
-            // 之前 release 块是空的 → 出的是未签名（或 debug 签名）的包，
-            // 能装但不能上架、也不能覆盖安装正式版。签名配置必须存在，
-            // 而**密钥与密码都不进仓库**（见下面的 gitignore 说明）。
+            // 缺 local.properties 的条目时**不**静默回退到 debug keystore：
+            // 回退的代价是「构建成功但包不是 release 签名」—— 能装、能跑，
+            // 只有上架或覆盖安装正式版时才暴露，而那时已经发出去了。
+            // 直接失败更安全：出不了包总比出个错签名的包好。
             //
-            // 缺 local.properties 的条目时回退到 debug 签名并给出提示 ——
-            // 让「忘了配签名」表现为一条警告 + 能装能跑的 APK，
-            // 而不是构建直接失败（失败会让人以为代码有问题）。
-            signingConfig = signingConfigs.create("release") {
-                val props = Properties()
-                // ⚠️ 路径必须相对 **rootProject**（= 仓库根 D:\code\dsh-android），
-                //    不是相对 app/ 模块。写成 "../local.properties" 会解析到
-                //    D:\code\local.properties —— 不存在，于是签名配置静默回退到
-                //    debug keystore，出来的包能装但不是 release 签名。
-                //    这个坑的表现很隐蔽：构建成功、apksigner 也能验过（它验的是
-                //    debug 那把），只有比对证书 DN 才发现。
-                val f = rootProject.file("local.properties")
-                if (f.exists()) f.inputStream().use { stream -> props.load(stream) }
-                // ⚠️ 必须显式转 String?：java.util.Properties.getProperty 的返回类型
-                //    在 Kotlin 里是平台类型（Any!），赋给 storePassword（String?）
-                //    会被 Kotlin DSL 的严格类型检查拒掉：
-                //      "Assignment type mismatch: actual type is 'Any', but 'String?' was expected"
-                //    直接写 val pass = props.getProperty(...) 不加类型是不行的。
-                val store: String? = props.getProperty("KS_STORE_FILE")
-                val pass: String? = props.getProperty("KS_PASS")
-                val keyPass: String? = props.getProperty("KS_KEY_PASS") ?: pass
-                val keyName: String? = props.getProperty("KS_KEY_ALIAS")
-                if (store != null && pass != null && rootProject.file(store).exists()) {
-                    storeFile = rootProject.file(store)
-                    storePassword = pass
-                    keyAlias = keyName ?: "dsh-release"
-                    keyPassword = keyPass
-                    // 明确告诉构建日志用的是哪把钥匙 —— 之前「静默回退到 debug」
-                    // 就是因为没有任何提示，只能靠事后比对证书 DN 才发现。
-                    logger.lifecycle("签名：${rootProject.file(store).name} (alias=${keyAlias})")
-                } else {
-                    // ⚠️ 这里**不**静默回退到 debug keystore。
-                    //
-                    // 回退的代价是「构建成功但包不是 release 签名」—— 能装、能跑，
-                    // 只有上架或覆盖安装正式版时才暴露，而那时已经发出去了。
-                    // 直接失败更安全：出不了包总比出个错签名的包好。
-                    throw GradleException(
-                        "未找到签名配置。请在 local.properties 里补上：\n" +
-                        "  KS_STORE_FILE=app/dsh-release.p12\n" +
-                        "  KS_PASS=<口令>\n" +
-                        "  KS_KEY_ALIAS=dsh-release\n" +
-                        "当前解析到的 local.properties：${f.absolutePath}（存在=${f.exists()}）\n" +
-                        "解析到的密钥路径：${store ?: "(未设置 KS_STORE_FILE)"}",
-                    )
+            // ⚠️ 但校验必须惰性：signingConfigs.create 的配置块在 Gradle
+            //    **配置阶段**就会执行，若无条件抛异常，CI 只跑 :app:assembleDebug
+            //    也会被 release 签名拦死（CI 不携带 release 密钥与 local.properties）。
+            //    仅当本次任务确实包含 release 变体时才要求签名；debug 包用 Android
+            //    默认 debug keystore 签名，与 release 密钥无关。
+            val buildsRelease = gradle.startParameter.taskNames.any {
+                it.contains("Release", ignoreCase = true)
+            }
+            if (buildsRelease) {
+                signingConfig = signingConfigs.create("release") {
+                    val props = Properties()
+                    // ⚠️ 路径必须相对 **rootProject**（= 仓库根），
+                    //    不是相对 app/ 模块。写成 "../local.properties" 会解析到仓库外。
+                    val f = rootProject.file("local.properties")
+                    if (f.exists()) f.inputStream().use { stream -> props.load(stream) }
+                    // ⚠️ 必须显式转 String?：java.util.Properties.getProperty 的返回类型
+                    //    在 Kotlin 里是平台类型（Any!），赋给 storePassword（String?）
+                    //    会被 Kotlin DSL 的严格类型检查拒掉。
+                    val store: String? = props.getProperty("KS_STORE_FILE")
+                    val pass: String? = props.getProperty("KS_PASS")
+                    val keyPass: String? = props.getProperty("KS_KEY_PASS") ?: pass
+                    val keyName: String? = props.getProperty("KS_KEY_ALIAS")
+                    if (store != null && pass != null && rootProject.file(store).exists()) {
+                        storeFile = rootProject.file(store)
+                        storePassword = pass
+                        keyAlias = keyName ?: "dsh-release"
+                        keyPassword = keyPass
+                        logger.lifecycle("签名：${rootProject.file(store).name} (alias=${keyAlias})")
+                    } else {
+                        throw GradleException(
+                            "未找到签名配置。请在 local.properties 里补上：\n" +
+                            "  KS_STORE_FILE=app/dsh-release.p12\n" +
+                            "  KS_PASS=<口令>\n" +
+                            "  KS_KEY_ALIAS=dsh-release\n" +
+                            "当前解析到的 local.properties：${f.absolutePath}（存在=${f.exists()}）\n" +
+                            "解析到的密钥路径：${store ?: "(未设置 KS_STORE_FILE)"}",
+                        )
+                    }
                 }
             }
         }
