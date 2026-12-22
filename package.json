@@ -4,7 +4,11 @@
   "private": true,
   "description": "DSH Android — nodejs-mobile 内嵌 dsh web + WebView",
   "type": "module",
+  "config": {
+    "dshVersion": "0.3.0-rc.4"
+  },
   "scripts": {
+    "fetch:runtime": "node scripts/fetch-runtime.mjs",
     "pack:runtime": "node scripts/pack-runtime.mjs",
     "verify:runtime": "node scripts/verify-runtime.mjs",
     "build:apk": "node scripts/build-apk.mjs",

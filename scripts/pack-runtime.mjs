@@ -2,13 +2,13 @@
 /**
  * 打包 dsh 运行时为 APK assets 用的 tar.gz。
  *
- * 源：  dsh-desktop 仓库的 resources/dsh-runtime（win32 平台 npm install 的产物）。
- *      位置覆盖变量（按优先级）：DSH_RUNTIME_SRC（直接指到 dsh-runtime 目录）
- *      > DSH_DESKTOP_REPO / DSH_DESKTOP（指到 dsh-desktop 仓库根）
- *      > 本机默认 D:/code/dsh-desktop。
- *      ⚠️ 后两个名字**都要认**：另两个脚本（sync-desktop-plugin、link-protocol-copies）
- *         读的是 DSH_DESKTOP_REPO，只设那一个会让本脚本找不到源，且报错完全
- *         看不出是变量名不一致。
+ * 源：  build/dsh-runtime —— 由 fetch-runtime.mjs 直接从 npm 上游拉的生产依赖树。
+ *      彻底不依赖 dsh-desktop 仓库（两仓库解耦）。
+ *      覆盖变量（按优先级）：DSH_RUNTIME_SRC（直接指到 dsh-runtime 目录）
+ *      > DSH_RUNTIME_DIR（fetch-runtime.mjs 的目标目录）
+ *      > 默认 build/dsh-runtime。
+ *      仍兼容旧的 DSH_DESKTOP_REPO / DSH_DESKTOP：显式指向某份 desktop 运行时树
+ *      时可用，但默认路径不再指向它。
  * 产物：app/src/main/assets/bundle/dsh-runtime.bin + build/runtime-manifest.json
  *
  * ⚠️ 文件名必须是 .bin：AAPT2 会把 assets 里 .gz 后缀的文件解压存储并去掉
@@ -25,7 +25,8 @@
  * 缺了就整个 harness 起不来。
  *
  * 拷贝用 robocopy（Windows 原生，受 safe-delete/慢 I/O 影响最小）；
- * 打包用 dsh-desktop 里的 tar npm 包（系统 tar.exe 在本机被 shim 拦截）。
+ * 打包用 build/pack-tools 里的 tar npm 包（由 fetch-runtime.mjs 安装，系统 tar.exe
+ * 在本机被 shim 拦截）。
  */
 
 import { createRequire } from 'node:module';
@@ -35,19 +36,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-// ⚠️ 不能写死作者机器上的路径 —— 别人 clone 下来必须能改。
-//    优先级：环境变量 DSH_RUNTIME_SRC > DSH_DESKTOP/resources/dsh-runtime > 报错提示。
+// 默认用本仓库自己从 npm 拉的运行时（fetch-runtime.mjs 产出），不依赖 desktop。
+// 优先级：DSH_RUNTIME_SRC > DSH_RUNTIME_DIR > DSH_DESKTOP_REPO/DSH_DESKTOP（兼容旧用法）> build/dsh-runtime。
 const SRC = process.env.DSH_RUNTIME_SRC
-    ?? path.join(
-        // ⚠️ 这里原来只读 DSH_DESKTOP，而 sync-desktop-plugin.mjs 与
-        //    link-protocol-copies.test.mjs 读的是 DSH_DESKTOP_REPO。
-        //    同一次 CI 里设了 DSH_DESKTOP_REPO，于是那两个脚本正常、
-        //    只有本脚本找不到运行时源，报错指向「找不到 DSH 运行时源：
-        //    D:/code/dsh-desktop/…」—— 完全看不出是变量名不一致。
-        //    现在两个名字都认，后者优先（与另外两个脚本一致）。
-        process.env.DSH_DESKTOP_REPO ?? process.env.DSH_DESKTOP ?? 'D:/code/dsh-desktop',
-        'resources', 'dsh-runtime',
-    );
+    ?? (process.env.DSH_RUNTIME_DIR ? path.resolve(process.env.DSH_RUNTIME_DIR) : null)
+    ?? (process.env.DSH_DESKTOP_REPO ?? process.env.DSH_DESKTOP
+        ? path.join(process.env.DSH_DESKTOP_REPO ?? process.env.DSH_DESKTOP, 'resources', 'dsh-runtime')
+        : null)
+    ?? path.join(ROOT, 'build', 'dsh-runtime');
 const STAGE = path.join(ROOT, 'build', 'runtime-stage');
 const OUT = path.join(ROOT, 'app', 'src', 'main', 'assets', 'bundle', 'dsh-runtime.bin');
 
@@ -56,11 +52,9 @@ const OUT = path.join(ROOT, 'app', 'src', 'main', 'assets', 'bundle', 'dsh-runti
 if (!fs.existsSync(SRC)) {
     console.error('找不到 DSH 运行时源：' + SRC);
     console.error('');
-    console.error('这个脚本需要一份 **win32 平台** 的 dsh 运行时（npm install 的产物）。');
-    console.error('两种取得方式：');
-    console.error('  1. 装一份 DSH Desktop，然后指向它的运行时：');
-    console.error('       set DSH_RUNTIME_SRC=C:\\path\\to\\dsh-desktop\\resources\\dsh-runtime');
-    console.error('  2. 自己 npm install 一份（需在 win32 上，因为要拉 win32 专属的可选依赖）');
+    console.error('先跑 fetch-runtime.mjs 从 npm 上游拉取运行时：');
+    console.error('   npm run fetch:runtime');
+    console.error('或设 DSH_RUNTIME_SRC 指向一份现成的 win32 平台 dsh 运行时目录。');
     console.error('');
     console.error('详见 README「首次构建」。');
     process.exit(1);
@@ -198,19 +192,31 @@ function stageShellPlugins() {
 async function main() {
     for (const d of [path.dirname(OUT)]) fs.mkdirSync(d, { recursive: true });
 
-    // 1) 阶段拷贝（robocopy /E 复制子树，/XD 排除目录名）
-    //    大目录删除会被本机 node safe-delete shim 拦截（阈值 50）→ 走 cmd rmdir
-    spawnSync('cmd', ['/c', 'rmdir', '/s', '/q', STAGE], { stdio: 'ignore' });
+    // 1) 阶段拷贝
+    //    Windows 用 robocopy（原生、受 safe-delete/慢 I/O 影响最小；大目录删除走 cmd rmdir）；
+    //    其他平台（如 Linux 本地校验）用 fs.cpSync 带 filter 排除同名目录。
+    fs.rmSync(STAGE, { recursive: true, force: true });
     fs.mkdirSync(STAGE, { recursive: true });
-    console.log('[1/3] robocopy 阶段拷贝…');
-    const rc = spawnSync('robocopy', [
-        SRC, STAGE, '/E', '/NFL', '/NDL', '/NJH', '/NP', '/MT:8',
-        '/XD', ...EXCLUDED_DIRS,
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
-    // robocopy 退出码 0-7 都算成功
-    if (rc.status === null || rc.status > 7) {
-        console.error('robocopy failed, status=', rc.status, rc.stderr?.toString());
-        process.exit(1);
+    if (process.platform === 'win32') {
+        spawnSync('cmd', ['/c', 'rmdir', '/s', '/q', STAGE], { stdio: 'ignore' });
+        fs.mkdirSync(STAGE, { recursive: true });
+        console.log('[1/3] robocopy 阶段拷贝…');
+        const rc = spawnSync('robocopy', [
+            SRC, STAGE, '/E', '/NFL', '/NDL', '/NJH', '/NP', '/MT:8',
+            '/XD', ...EXCLUDED_DIRS,
+        ], { stdio: ['ignore', 'ignore', 'pipe'] });
+        // robocopy 退出码 0-7 都算成功
+        if (rc.status === null || rc.status > 7) {
+            console.error('robocopy failed, status=', rc.status, rc.stderr?.toString());
+            process.exit(1);
+        }
+    } else {
+        console.log('[1/3] fs.cpSync 阶段拷贝…');
+        const excluded = new Set(EXCLUDED_DIRS);
+        fs.cpSync(SRC, STAGE, {
+            recursive: true,
+            filter: (src) => !excluded.has(path.basename(src)),
+        });
     }
 
     // 1.2) 剔除只在源码导航/调试时用到的文件
@@ -337,17 +343,15 @@ async function main() {
         process.exit(1);
     }
 
-    // 3) tar.gz（复用 dsh-desktop 的 tar 包；系统 tar.exe 被 shim 拦截）
+    // 3) tar.gz（用 build/pack-tools 里由 fetch-runtime.mjs 安装的 tar 包；
+    //    系统 tar.exe 在本机被 shim 拦截，且不再复用 dsh-desktop 的 node_modules）
     console.log('[2/3] tar.gz 打包（gzip level 6）…');
-    // ⚠️ 这里曾经**硬编码** 'D:/code/dsh-desktop/'，而上面的 SRC 明明支持
-    //    DSH_RUNTIME_SRC / DSH_DESKTOP 环境变量。两处不一致的后果是：
-    //    在 CI 或别人机器上，runtime 源能按环境变量找到（守卫放行），
-    //    却在 require('tar') 这一步因为路径写死而失败 —— 报错指向 tar 而不是
-    //    「路径不对」，极难定位。统一走同一个解析结果。
-    const desktopRepo = process.env.DSH_DESKTOP_REPO
-        ?? process.env.DSH_DESKTOP
-        ?? (process.env.DSH_RUNTIME_SRC ? path.dirname(path.dirname(SRC)) : 'D:/code/dsh-desktop');
-    const req = createRequire(path.join(desktopRepo, 'package.json'));
+    const packTools = path.join(ROOT, 'build', 'pack-tools', 'package.json');
+    if (!fs.existsSync(path.join(ROOT, 'build', 'pack-tools', 'node_modules', 'tar', 'package.json'))) {
+        console.error('缺少打包工具 tar：先跑 npm run fetch:runtime');
+        process.exit(1);
+    }
+    const req = createRequire(packTools);
     const tar = req('tar');
     const t0 = Date.now();
     await tar.c({

@@ -111,35 +111,6 @@ const ATTACHMENT_HELPER = [
     '',
 ].join('\n');
 
-/**
- * 文件写入（dsh-fs-local）：那里把 link 取成 `internals.linkFile ?? link` 别名，
- * 所以辅助函数要**接收 link 函数本身**，保住测试接缝。
- */
-const FS_LOCAL_HELPER = [
-    '/**',
-    ' * Android 适配：app 进程被 SELinux neverallow 禁止对 app_data_file 建硬链接。',
-    ' * 把 linkFn 作为参数传入是为了保住 internals.linkFile 这个测试接缝。',
-    ' * 提交用 O_CREAT|O_EXCL，创建动作本身原子 —— 并发创建者一样拿到 EEXIST，',
-    ' * 调用方（throwGuardedCreateFailure）的冲突判定不受影响。',
-    ' */',
-    'async function linkOrExclusiveCopy(linkFn, source, target) {',
-    '    try {',
-    '        await linkFn(source, target);',
-    '        return;',
-    '    } catch (error) {',
-    '        const code = error?.code;',
-    '        if (code !== "EACCES" && code !== "EPERM" && code !== "EOPNOTSUPP" && code !== "ENOTSUP") throw error;',
-    '    }',
-    '    const handle = await open(target, "wx");',
-    '    try {',
-    '        await handle.writeFile(await readFile(source));',
-    '    } finally {',
-    '        await handle.close();',
-    '    }',
-    '}',
-    '',
-    '',
-].join('\n');
 
 /** 逐文件、逐调用点的清单。edit 找不到原文就报错退出，绝不静默跳过。 */
 const JOBS = [
@@ -166,20 +137,6 @@ const JOBS = [
             [
                 'await internals.fs.link(staged, currentPath);',
                 'await publishWithExclusiveCreate(staged, currentPath, internals);',
-            ],
-        ],
-    },
-    {
-        // ⚠️ 这个点是**别名调用**：文件里写的是 `await linkFile(...)`，`linkFile`
-        //    来自 `internals.linkFile ?? link`。所以 grep "\\blink\\s*\\(" 抓不到它 ——
-        //    第一版扫描器就这样放过了这里，还报了「OK」。检测必须解析别名。
-        file: '@deepseek-ai/dsh-fs-local/lib/index.js',
-        helper: FS_LOCAL_HELPER,
-        anchor: 'async function writeFileAtomic(absolutePath, content, mode, signal, internals = {}, createIfAbsent) {',
-        edits: [
-            [
-                'await linkFile(tempPath, absolutePath);',
-                'await linkOrExclusiveCopy(linkFile, tempPath, absolutePath);',
             ],
         ],
     },

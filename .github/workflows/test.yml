@@ -1,34 +1,11 @@
-# 回归测试 + APK 构建。
+# 回归测试 + APK 构建（自包含，不依赖 dsh-desktop）。
 #
-# ── 为什么现在才有 CI ────────────────────────────────────────────────────────
-# 本仓库原先没有任何 CI，测试一直在本机跑。本机没有硬上限，容易「改完顺手跑一下、
-# 忘了跑全套」—— 这次做流式中转就真的漏了 test:link-copies（分发副本没同步），
-# 是 sync 之后才补跑才发现的。放进 CI 之后，漏跑不再依赖记性。
-#
-# ── ⚠️ 为什么这里不 checkout dsh-desktop ─────────────────────────────────────
-# apk-build 需要 dsh-desktop/resources/dsh-runtime（461MB / 26496 文件），
-# 三个脚本也都默认去找本机路径 D:/code/dsh-desktop。两种 checkout 写法都试过，
-# 都不行：
-#
-#   ① path 放在工作区内 → 第二个 checkout 会先 "Deleting the contents of
-#      <workspace>"，把前一个 checkout 出来的 dsh-mobile 自己一起删掉；
-#   ② path 指向工作区外 → checkout 直接拒绝：
-#      "Repository path '…\dsh-mobile\dsh-desktop' is not under '…\dsh-mobile'"。
-#
-# checkout 的 path 本来就设计成「工作区内的子目录」，不是任意路径。
-# 所以改成：**运行时作为 artifact 传进来**，CI 不碰 dsh-desktop 仓库。
-#
-# 代价：test:link-copies 校验的 dsh-desktop 分发副本在这条流水线里拿不到，
-# 该项自动跳过（脚本对找不到仓库有守卫）。不致命 —— copies 的**主要**作用
-# （规范源 ↔ 两份插件副本逐字节一致）仍被覆盖，那份分发副本由开发者机器上的
-# sync-desktop-plugin.mjs 同步。
-#
-# ── 运行时 artifact 从哪来 ────────────────────────────────────────────────────
-# 手动：本地跑 npm run pack:runtime，然后
-#   gh workflow run runtime-pack.yml
-# 或直接用本地已有的 app/src/main/assets/bundle/dsh-runtime.bin（42MB）。
-# 由 runtime-pack.yml 负责上传，apk-build 负责下载 —— 两者分离是为了
-# 「运行时没变就别重跑 42MB 的传输」。
+# ── 运行时从哪来 ──────────────────────────────────────────────────────────────
+# apk-build 直接跑 fetch-runtime.mjs 从 npm 上游拉 @deepseek-ai/dsh 生产依赖树，
+# 再跑 pack-runtime.mjs 打 Android 补丁并打包。两仓库彻底解耦：
+#   · 不再需要作者本机 D:/code/dsh-desktop 的 461MB 运行时树；
+#   · 不再依赖 runtime-pack.yml 上传的 artifact（30 天过期会让 apk-build 必挂）。
+# 跟进上游版本只改 package.json 的 config.dshVersion。
 #
 # ── 跑什么 ────────────────────────────────────────────────────────────────────
 # 直接跑 npm run test:all，不逐个列举 —— 少写一个套件名就等于少跑一个测试，
@@ -96,44 +73,24 @@ jobs:
           distribution: 'zulu'
           java-version: '17'
 
-      - name: 取运行时
-        uses: actions/download-artifact@v4
-        with:
-          # 找不到时不报错而是接着跑：仓库里可能已有一份（虽然 .gitignore 排除了
-          # dsh-runtime.bin，但开发机上往往已经打好）。让 build 自己报缺什么，
-          # 比在这里报「artifact 不存在」更容易懂。
-          name: dsh-runtime
-          path: runtime-artifact
-          merge-multiple: true
+      # 直接从 npm 上游拉运行时并打 Android 补丁，全程自包含，不再依赖
+      # runtime-pack.yml 上传的 artifact（那个 artifact 30 天过期后 apk-build 必挂），
+      # 也不依赖作者本机的 dsh-desktop 仓库。
+      - name: 拉上游运行时
+        run: npm run fetch:runtime
 
-      - name: 落位运行时
+      - name: 打包运行时
+        run: npm run pack:runtime
+
+      - name: 核对运行时产物
+        shell: pwsh
         run: |
-          # artifact 里是 pack:runtime 的产物（dsh-runtime.bin + manifest），
-          # 直接放到 assets/bundle/ —— 也就是 build:apk 会读的位置。
-          # 不走 pack:runtime：它需要 dsh-desktop 那 461MB 源码树来重新打包，
-          # 而运行时本身没变时重新打包毫无意义（tar 字节级一致却要花几分钟）。
-          $src = 'runtime-artifact'
-          $dst = 'app/src/main/assets/bundle'
-          if (-not (Test-Path "$src/dsh-runtime.bin")) {
-            Write-Host "artifact 里没有 dsh-runtime.bin，实际内容："
-            Get-ChildItem $src -Recurse -File | Select-Object -First 10 FullName
-            exit 1
-          }
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Copy-Item "$src/*" $dst -Force
-          Write-Host ("运行时已落位：{0:N1} MB" -f ((Get-Item "$dst/dsh-runtime.bin").Length / 1MB))
-          # 兼容豁免随运行时 artifact 一起来。缺了不会让构建失败（老 artifact 里
-          # 没有这个文件），但**必须让人看见** —— 否则症状是「内置插件加载失败」
-          # 而构建日志一片绿。
-          if (Test-Path "$dst/compatibility.json") {
-            Write-Host "兼容豁免：$(Get-Content "$dst/compatibility.json" -Raw)"
-          } else {
-            Write-Host '::warning::artifact 里没有 compatibility.json —— 这个 APK 不会带任何兼容豁免'
-          }
-          if (Test-Path "$src/runtime-manifest.json") {
-            New-Item -ItemType Directory -Force -Path 'build' | Out-Null
-            Copy-Item "$src/runtime-manifest.json" 'build/' -Force
-          }
+          $f = 'app/src/main/assets/bundle/dsh-runtime.bin'
+          if (-not (Test-Path $f)) { throw "缺 $f" }
+          Write-Host ("运行时已落位：{0:N1} MB" -f ((Get-Item $f).Length / 1MB))
+          $c = 'app/src/main/assets/bundle/compatibility.json'
+          if (Test-Path $c) { Write-Host "兼容豁免：$(Get-Content $c -Raw)" }
+          else { Write-Host '::warning::没有 compatibility.json —— 这个 APK 不会带任何兼容豁免' }
 
       - name: 构建 APK（debug）
         run: npm run build:apk
