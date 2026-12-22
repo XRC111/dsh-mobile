@@ -70,6 +70,30 @@ if (!env.GRADLE_USER_HOME) {
 const args = process.argv.slice(2);
 if (args.length === 0) args.push(':app:assembleDebug');
 
+// ⚠️ gradle.properties 里写死了作者本机的 org.gradle.java.home（Android Studio JBR）。
+// 该 Gradle 属性优先级高于 JAVA_HOME，CI 上 setup-java 设的 JAVA_HOME 会被它盖掉，
+// 而 runner 上并没有 D:/Android/Android Studio/jbr →
+// "Value 'D:/Android/Android Studio/jbr' given for org.gradle.java.home is invalid"。
+// 这里只在该路径确实不存在时把该行注释掉，让 Gradle 回退到 JAVA_HOME；
+// 本机路径存在时完全不动，作者本机行为保持不变。
+const gradleProps = path.join(ROOT, 'gradle.properties');
+if (fs.existsSync(gradleProps)) {
+    const raw = fs.readFileSync(gradleProps, 'utf8');
+    const m = raw.match(/^(\s*)org\.gradle\.java\.home\s*=\s*(.+)$/m);
+    if (m) {
+        const configured = m[2].trim().replace(/\\:/g, ':').replace(/\\\\/g, '\\');
+        const inCI = process.env.CI === 'true' || process.env.CI === '1';
+        if (inCI || !fs.existsSync(configured)) {
+            const patched = raw.replace(
+                /^(\s*)org\.gradle\.java\.home\s*=/m,
+                '# $1org.gradle.java.home =  # CI/路径不存在，禁用以使用 JAVA_HOME',
+            );
+            fs.writeFileSync(gradleProps, patched);
+            console.log('[build] 已禁用 gradle.properties 的本机 org.gradle.java.home → 使用 JAVA_HOME');
+        }
+    }
+}
+
 /**
  * 产物路径：从 gradle 任务名推导出 buildType。
  *
